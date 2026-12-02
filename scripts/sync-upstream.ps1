@@ -38,7 +38,7 @@ foreach ($p in ($gitCmdPaths + $ghCmdPaths)) {
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location -LiteralPath $repoRoot
 
-# Configure token for GitHub CLI from environment (User or Process)
+# Configure Git/GitHub CLI auth: prefer a valid token, otherwise fall back to gh keyring login
 if (-not $env:GH_TOKEN -and -not $env:GITHUB_TOKEN) {
   $userToken = [System.Environment]::GetEnvironmentVariable("GH_TOKEN", "User")
   if (-not $userToken) {
@@ -49,39 +49,85 @@ if (-not $env:GH_TOKEN -and -not $env:GITHUB_TOKEN) {
   }
 }
 
-Write-Host "==> Checking git status..." -ForegroundColor Cyan
-$gitStatus = & git status --porcelain -uno
-if ($gitStatus) {
-  Write-Host "Error: Working directory has uncommitted tracked changes. Please stash or commit them before updating." -ForegroundColor Red
-  exit 1
+$ghAuthCheck = & gh auth status 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0 -or $ghAuthCheck -match 'The token in (GH_TOKEN|GITHUB_TOKEN) is invalid') {
+  Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+  Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+  $ghAuthCheck = & gh auth status 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host "Error: GitHub CLI is not authenticated. Run 'gh auth login' first." -ForegroundColor Red
+    exit 1
+  }
 }
 
-# Fetch remotes
-Write-Host "==> Fetching latest changes from origin and upstream..." -ForegroundColor Cyan
-& git fetch origin
-& git fetch upstream --tags
+$gitCredArgs = @('-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential')
 
-# Check if there are updates from upstream
-& git checkout main
-& git pull origin main
+# Remember manual conflict resolutions across future syncs
+& git config rerere.enabled true 2>$null
 
-$behindCount = (& git rev-list --count "HEAD..upstream/$UpstreamBranch").Trim()
-if ([int]$behindCount -eq 0) {
-  Write-Host "==> Fork is already up to date with upstream/$UpstreamBranch! Nothing to merge." -ForegroundColor Green
-  exit 0
+$gitDir = (& git rev-parse --git-dir).Trim()
+$mergeHeadPath = Join-Path $gitDir "MERGE_HEAD"
+$currentBranch = (& git rev-parse --abbrev-ref HEAD).Trim()
+$resumingSync = $false
+$behindCount = 0
+
+if ($currentBranch -like "sync/upstream-*") {
+  $remainingConflicts = & git diff --name-only --diff-filter=U
+  if ($remainingConflicts) {
+    Write-Host "Error: Branch '$currentBranch' still has unresolved conflicts:" -ForegroundColor Red
+    $remainingConflicts | ForEach-Object { Write-Host " - $_" -ForegroundColor Red }
+    Write-Host "Resolve them, then re-run sync_upstream.bat to continue." -ForegroundColor Yellow
+    exit 1
+  }
+  if (Test-Path -LiteralPath $mergeHeadPath) {
+    Write-Host "==> Committing resolved merge on $currentBranch..." -ForegroundColor Cyan
+    $timestamp = $currentBranch -replace '^sync/upstream-', ''
+    & git commit -m "sync: merge upstream/$UpstreamBranch updates ($timestamp)"
+    if ($LASTEXITCODE -ne 0) { exit 1 }
+  } else {
+    Write-Host "==> Resuming existing sync branch $currentBranch..." -ForegroundColor Cyan
+  }
+  $syncBranch = $currentBranch
+  $resumingSync = $true
 }
 
-Write-Host "==> Upstream has $behindCount new commit(s). Preparing merge..." -ForegroundColor Yellow
+if (-not $resumingSync) {
+  Write-Host "==> Checking git status..." -ForegroundColor Cyan
+  $gitStatus = & git status --porcelain -uno
+  if ($gitStatus) {
+    Write-Host "Error: Working directory has uncommitted tracked changes. Please stash or commit them before updating." -ForegroundColor Red
+    exit 1
+  }
 
-$timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$syncBranch = "sync/upstream-$timestamp"
+  # Fetch remotes
+  Write-Host "==> Fetching latest changes from origin and upstream..." -ForegroundColor Cyan
+  & git @gitCredArgs fetch origin
+  if ($LASTEXITCODE -ne 0) { exit 1 }
+  & git fetch upstream --tags
+  if ($LASTEXITCODE -ne 0) { exit 1 }
 
-Write-Host "==> Creating branch $syncBranch..." -ForegroundColor Cyan
-& git checkout -b $syncBranch
+  # Check if there are updates from upstream
+  & git checkout main
+  & git @gitCredArgs pull origin main
+  if ($LASTEXITCODE -ne 0) { exit 1 }
 
-Write-Host "==> Merging upstream/$UpstreamBranch..." -ForegroundColor Cyan
-$mergeOutput = & git merge "upstream/$UpstreamBranch" -m "sync: merge upstream/$UpstreamBranch updates ($timestamp)" 2>&1
-if ($LASTEXITCODE -ne 0) {
+  $behindCount = (& git rev-list --count "HEAD..upstream/$UpstreamBranch").Trim()
+  if ([int]$behindCount -eq 0) {
+    Write-Host "==> Fork is already up to date with upstream/$UpstreamBranch! Nothing to merge." -ForegroundColor Green
+    exit 0
+  }
+
+  Write-Host "==> Upstream has $behindCount new commit(s). Preparing merge..." -ForegroundColor Yellow
+
+  $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
+  $syncBranch = "sync/upstream-$timestamp"
+
+  Write-Host "==> Creating branch $syncBranch..." -ForegroundColor Cyan
+  & git checkout -b $syncBranch
+
+  Write-Host "==> Merging upstream/$UpstreamBranch..." -ForegroundColor Cyan
+  $mergeOutput = & git merge "upstream/$UpstreamBranch" -m "sync: merge upstream/$UpstreamBranch updates ($timestamp)" 2>&1
+  if ($LASTEXITCODE -ne 0) {
   Write-Host "Conflict detected during merge. Resolving known fork divergences..." -ForegroundColor Yellow
   
   # 1. Pruned CI files that fork intentionally deleted: keep deleted
@@ -247,20 +293,71 @@ if ($LASTEXITCODE -ne 0) {
     & git add $journalFile
   }
 
-  # Check if other conflicts remain
-  $remainingConflicts = & git diff --name-only --diff-filter=U
-  if ($remainingConflicts) {
-    Write-Host "Unresolved conflicts in:" -ForegroundColor Red
-    $remainingConflicts | ForEach-Object { Write-Host " - $_" -ForegroundColor Red }
-    Write-Host "Please resolve conflicts manually, commit, and push." -ForegroundColor Red
-    exit 1
-  }
+    # 8. Upstream-owned files (no fork customizations): accept upstream if stale history causes a conflict
+    #    Fork-protected membership/users/release files are explicitly excluded and will never be auto-overwritten.
+    $forkProtectedPatterns = @(
+      "*membership*",
+      "apps/server/src/routes/users/*",
+      "apps/server/src/services/userService.ts",
+      "apps/server/src/db/schema.ts",
+      "apps/server/src/jobs/poller/sessionLifecycle.ts",
+      "apps/web/src/pages/UserDetail*",
+      "apps/web/src/components/users/*",
+      "apps/web/src/hooks/queries/useUsers.ts",
+      "apps/web/src/lib/api.ts",
+      "packages/shared/src/*",
+      ".github/workflows/release.yml"
+    )
+    $upstreamOwnedPatterns = @(
+      "apps/web/src/components/history/HistoryTable.tsx",
+      "pnpm-lock.yaml",
+      "CONTRIBUTING.md",
+      "SECURITY.md",
+      "README.md",
+      ".github/ISSUE_TEMPLATE/*",
+      ".github/DISCUSSION_TEMPLATE/*",
+      ".github/pull_request_template.md"
+    )
 
-  & git commit -m "sync: merge upstream/$UpstreamBranch updates ($timestamp)"
+    $stillUnmerged = & git diff --name-only --diff-filter=U
+    foreach ($uFile in $stillUnmerged) {
+      $isProtected = $false
+      foreach ($p in $forkProtectedPatterns) {
+        if ($uFile -like $p) { $isProtected = $true; break }
+      }
+      if ($isProtected) { continue }
+
+      $isUpstreamOwned = $false
+      foreach ($u in $upstreamOwnedPatterns) {
+        if ($uFile -like $u) { $isUpstreamOwned = $true; break }
+      }
+      if ($isUpstreamOwned) {
+        Write-Host "  -> Accepting upstream version for non-fork file $uFile..." -ForegroundColor Gray
+        & git checkout --theirs $uFile 2>&1 | Out-Null
+        & git add $uFile
+      }
+    }
+
+    # Check if other conflicts remain (e.g. fork-protected files that need careful manual merge)
+    $remainingConflicts = & git diff --name-only --diff-filter=U
+    if ($remainingConflicts) {
+      Write-Host "Unresolved conflicts in:" -ForegroundColor Red
+      $remainingConflicts | ForEach-Object { Write-Host " - $_" -ForegroundColor Red }
+      Write-Host "Resolve them (preserving fork membership/access features), then re-run sync_upstream.bat to commit and finish." -ForegroundColor Yellow
+      exit 1
+    }
+
+    & git commit -m "sync: merge upstream/$UpstreamBranch updates ($timestamp)"
+    if ($LASTEXITCODE -ne 0) { exit 1 }
+  }
 }
 
 Write-Host "==> Pushing branch $syncBranch to origin..." -ForegroundColor Cyan
-& git push -u origin $syncBranch --no-verify
+& git @gitCredArgs push -u origin $syncBranch --no-verify
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "Error: Failed to push $syncBranch to origin." -ForegroundColor Red
+  exit 1
+}
 
 Write-Host "==> Creating Pull Request on fmfreire/Tracearr..." -ForegroundColor Cyan
 $prBody = @"
@@ -270,15 +367,27 @@ All custom membership controls, automated enforcement policies, and duplicate fi
 "@
 
 $prUrl = & gh pr create --repo fmfreire/Tracearr --base main --head $syncBranch --title "sync: upstream updates ($timestamp)" --body "$prBody"
+if ($LASTEXITCODE -ne 0 -or -not $prUrl) {
+  Write-Host "Error: Failed to create PR." -ForegroundColor Red
+  exit 1
+}
 Write-Host "==> PR created: $prUrl" -ForegroundColor Green
 
 Write-Host "==> Merging PR into main with admin approval..." -ForegroundColor Cyan
 & gh pr merge $prUrl --repo fmfreire/Tracearr --merge --admin
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "Error: Failed to merge PR $prUrl." -ForegroundColor Red
+  exit 1
+}
 
 Write-Host "==> Pulling updated main locally..." -ForegroundColor Cyan
 & git checkout . 2>&1 | Out-Null
 & git checkout main 2>&1 | Out-Null
-& git pull origin main 2>&1 | Write-Host
+& git @gitCredArgs pull origin main 2>&1 | Write-Host
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "Error: Failed to pull updated main." -ForegroundColor Red
+  exit 1
+}
 
 Write-Host "==> Cleaning up local branch $syncBranch..." -ForegroundColor Gray
 & git branch -D $syncBranch 2>&1 | Out-Null
