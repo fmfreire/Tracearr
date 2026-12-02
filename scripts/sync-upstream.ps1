@@ -232,18 +232,23 @@ if (-not $resumingSync) {
     $journalFullPath = Join-Path $repoRoot $journalFile
     $journalJson = Get-Content $journalFullPath -Raw | ConvertFrom-Json
 
-    # Find highest index from upstream entries excluding membership_enforcement
+    # Find highest index and timestamp from upstream entries excluding membership_enforcement
     $upstreamEntries = $journalJson.entries | Where-Object { $_.tag -notlike "*membership_enforcement*" }
     $maxIdx = -1
+    $maxWhen = 0
     $lastTag = ""
     foreach ($entry in $upstreamEntries) {
       if ($entry.idx -gt $maxIdx) {
         $maxIdx = $entry.idx
         $lastTag = $entry.tag
       }
+      if ($entry.when -gt $maxWhen) {
+        $maxWhen = [int64]$entry.when
+      }
     }
 
     $nextIdx = $maxIdx + 1
+    $nextWhen = [Math]::Max($maxWhen + 1000, [int64][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
     $paddedIdx = $nextIdx.ToString("D4")
     $newTag = "${paddedIdx}_membership_enforcement"
 
@@ -289,7 +294,7 @@ if (-not $resumingSync) {
     $newEntry = [PSCustomObject]@{
       idx = $nextIdx
       version = "7"
-      when = 1793721824219
+      when = $nextWhen
       tag = $newTag
       breakpoints = $true
     }
