@@ -53,14 +53,29 @@ foreach ($p in $ghCmdPaths) {
   }
 }
 
-# ── Token ─────────────────────────────────────────────────────────────────────
-if (-not $env:GH_TOKEN) {
-  $env:GH_TOKEN = [System.Environment]::GetEnvironmentVariable("GH_TOKEN", "User")
+# ── Token / Auth ──────────────────────────────────────────────────────────────
+if (-not $env:GH_TOKEN -and -not $env:GITHUB_TOKEN) {
+  $userToken = [System.Environment]::GetEnvironmentVariable("GH_TOKEN", "User")
+  if (-not $userToken) {
+    $userToken = [System.Environment]::GetEnvironmentVariable("GITHUB_TOKEN", "User")
+  }
+  if ($userToken) {
+    $env:GH_TOKEN = $userToken
+  }
 }
-if (-not $env:GH_TOKEN) {
-  Write-Error "GH_TOKEN is not set. Store it via: [System.Environment]::SetEnvironmentVariable('GH_TOKEN','ghp_...','User')"
-  exit 1
+
+$ghAuthCheck = & gh auth status 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0 -or $ghAuthCheck -match 'The token in (GH_TOKEN|GITHUB_TOKEN) is invalid') {
+  Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+  Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+  $ghAuthCheck = & gh auth status 2>&1 | Out-String
+  if ($LASTEXITCODE -ne 0) {
+    Write-Error "GitHub CLI is not authenticated. Run 'gh auth login' first."
+    exit 1
+  }
 }
+
+$gitCredArgs = @('-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential')
 
 # ── Repo root ──────────────────────────────────────────────────────────────────
 $repoRoot = git -C $PSScriptRoot rev-parse --show-toplevel 2>$null
@@ -72,7 +87,8 @@ Write-Host "📁 Repo root: $repoRoot" -ForegroundColor Cyan
 Write-Host "`n🔄 Ensuring main is up to date..." -ForegroundColor Cyan
 git checkout . 2>$null
 git checkout main
-git pull origin main
+git @gitCredArgs pull origin main
+if ($LASTEXITCODE -ne 0) { exit 1 }
 $repo = git remote get-url origin | Select-String 'github\.com[:/](.+?)(?:\.git)?$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
 Write-Host "   Remote: $repo"
 
@@ -99,9 +115,10 @@ if ($Version) {
     Sort-Object { $_.Major * 1000000 + $_.Minor * 1000 + $_.Patch } |
     Select-Object -Last 1
 
-  # Highest existing git tag (local + remote)
-  git fetch origin --tags --quiet 2>$null
-  $tagVersion = git tag --list "v*" |
+  # Highest existing git tag on origin (avoids stale upstream-only local tags)
+  $tagVersion = git @gitCredArgs ls-remote --tags origin "refs/tags/v*" |
+    ForEach-Object { if ($_ -match 'refs/tags/(v[^\^\s]+)$') { $Matches[1] } } |
+    Sort-Object -Unique |
     ForEach-Object { Parse-SemVer $_ } |
     Where-Object { $_ -and $_.Raw -notmatch '-' } |   # skip pre-release tags
     Sort-Object { $_.Major * 1000000 + $_.Minor * 1000 + $_.Patch } |
@@ -186,14 +203,11 @@ if ($existingTag) {
     exit 1
   }
 }
-$remoteTag = git ls-remote origin "refs/tags/$tag"
+$remoteTag = git @gitCredArgs ls-remote origin "refs/tags/$tag"
 if ($remoteTag) {
   if ($Force) {
     Write-Host "Overwriting existing remote tag $tag (-Force)..." -ForegroundColor Yellow
-    $savedToken = $env:GH_TOKEN
-    $env:GH_TOKEN = ""
-    git push origin ":refs/tags/$tag" --no-verify 2>&1 | Out-Null
-    $env:GH_TOKEN = $savedToken
+    git @gitCredArgs push origin ":refs/tags/$tag" --no-verify 2>&1 | Out-Null
   } else {
     Write-Error "Tag $tag already exists on remote. Nothing to do (or pass -Force to re-release)."
     exit 0
@@ -233,25 +247,35 @@ if (-not $SkipPR) {
   }
   git commit --no-verify -m "chore: prepare release v$nextVersion"
 
-  # Push branch (temporarily clearing GH_TOKEN so git uses keyring credential manager)
-  $savedToken = $env:GH_TOKEN
-  $env:GH_TOKEN = ""
-  git push -u origin $branch --no-verify 2>&1 | Write-Host
-  $env:GH_TOKEN = $savedToken
+  # Push branch
+  git @gitCredArgs push -u origin $branch --no-verify 2>&1 | Write-Host
+  if ($LASTEXITCODE -ne 0) {
+    Write-Error "Failed to push branch $branch."
+    exit 1
+  }
 
   Write-Host "`n🔀 Creating and merging PR..." -ForegroundColor Cyan
   $prUrl = gh pr create --repo $repo --base main --head $branch `
     --title "chore: prepare release v$nextVersion" `
     --body "Automated release bump and metadata ahead of release tag $tag." 2>&1 | Select-String "https://" | Select-Object -First 1
+  if ($LASTEXITCODE -ne 0 -or -not $prUrl) {
+    Write-Error "Failed to create PR."
+    exit 1
+  }
   Write-Host "   PR: $prUrl"
 
   gh pr merge $prUrl --repo $repo --merge --admin | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    Write-Error "Failed to merge PR $prUrl."
+    exit 1
+  }
   Write-Host "   ✅ PR merged"
 
   # Pull updated main
   git checkout .
   git checkout main
-  git pull origin main
+  git @gitCredArgs pull origin main
+  if ($LASTEXITCODE -ne 0) { exit 1 }
   git branch -d $branch 2>$null
 }
 
@@ -259,10 +283,7 @@ if (-not $SkipPR) {
 Write-Host "`n🏷  Tagging $tag and pushing..." -ForegroundColor Cyan
 git tag $tag
 
-$savedToken = $env:GH_TOKEN
-$env:GH_TOKEN = ""
-$pushOutput = git push origin $tag --no-verify 2>&1
-$env:GH_TOKEN = $savedToken
+$pushOutput = git @gitCredArgs push origin $tag --no-verify 2>&1
 
 # A new tag line or tag reference in output means success even if exit code is 1 (Husky noise)
 if ($pushOutput -match "\* \[new tag\]" -or $pushOutput -match "-> $tag" -or $pushOutput -match "\[forced update\]") {
