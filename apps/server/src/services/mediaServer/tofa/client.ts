@@ -14,6 +14,7 @@ import {
 } from '../../../utils/http.js';
 import { createLogger } from '../../../utils/logger.js';
 import { assertSafeProbeUrl, probeRefusal } from '../../../utils/ssrf.js';
+import { newestBy } from '../shared/parserUtils.js';
 import {
   FullSyncRequiredError,
   INCREMENTAL_CAP_RATIO,
@@ -24,10 +25,12 @@ import {
   type MediaUser,
   type MediaLibrary,
   type MediaLibraryItem,
+  type MediaProfile,
   type MediaServerConfig,
   type DownloadSourceDescription,
   type DownloadSourceRequest,
   type NotNeeded,
+  type ServerRequests,
   type SyncCursor,
 } from '../types.js';
 import { lookupTofaMedia } from './mediaLookup.js';
@@ -42,9 +45,11 @@ import {
   parseTofaShowChildren,
   parseAccountLinks,
   parseDiscoveryPoster,
+  parseProfiles,
   parseUsers,
   type TofaLinkedAccount,
 } from './parser.js';
+import { mapTofaRequest } from './requests.js';
 import type {
   TofaApiKey,
   TofaCloudUser,
@@ -64,6 +69,7 @@ import type {
   TofaMediaPage,
   TofaMetrics,
   TofaNowPlaying,
+  TofaNowPlayingSession,
   TofaPlaybackSession,
   TofaProfile,
   TofaRequest,
@@ -122,6 +128,44 @@ const LISTED_DOWNLOADS_KEPT_MS = 5 * 60 * 1000;
 const listedDownloadKey = (url: string, fileId: string | null, deviceId: string | null) =>
   `${url}:${fileId}:${deviceId}`;
 
+/**
+ * The sessions each server's last read left without their media, with why, by server URL. A
+ * session is logged when it goes undescribed, not every poll. A channel play can go back and forth,
+ * so its return is logged only at debug.
+ */
+const undescribedSessions = new Map<string, Map<string, string>>();
+
+function undescribedReason(
+  row: TofaPlaybackSession,
+  playing: TofaNowPlayingSession | undefined,
+  media: Map<string, TofaMedia>
+): string {
+  if (!playing) return 'now-playing does not list it';
+  if (!row.media_id) return 'it names no media';
+  if (!media.has(row.media_id)) return 'the media lookup did not return its media';
+  return 'its show does not list its file';
+}
+
+function logUndescribedSessions(
+  url: string,
+  kept: Set<string>,
+  undescribed: [string, string][]
+): void {
+  const previous = undescribedSessions.get(url) ?? new Map<string, string>();
+  const current = new Map(undescribed);
+  for (const [sessionId, reason] of current) {
+    if (previous.get(sessionId) !== reason) {
+      log.info(`session ${sessionId} read without its media: ${reason}`);
+    }
+  }
+  for (const sessionId of previous.keys()) {
+    if (kept.has(sessionId) && !current.has(sessionId)) {
+      log.debug(`session ${sessionId} read with its media again`);
+    }
+  }
+  undescribedSessions.set(url, current);
+}
+
 type LibraryPage = { items: MediaLibraryItem[]; totalCount: number; rawCount?: number };
 
 /** A library's episodes that have a file, grouped by show, in the order getLibraryLeaves pages them */
@@ -146,13 +190,11 @@ function cursorRevision(cursor: SyncCursor): number {
  * no device id is never folded into another.
  */
 function newestPerDeviceAndFile(rows: TofaPlaybackSession[]): TofaPlaybackSession[] {
-  const newest = new Map<string, TofaPlaybackSession>();
-  for (const row of rows) {
-    const key = `${row.user_id}:${row.device_id ?? row.session_id}:${row.media_file_id}`;
-    const kept = newest.get(key);
-    if (!kept || Date.parse(row.created_at) > Date.parse(kept.created_at)) newest.set(key, row);
-  }
-  return [...newest.values()];
+  return newestBy(
+    rows,
+    (row) => `${row.user_id}:${row.device_id ?? row.session_id}:${row.media_file_id}`,
+    (row) => Date.parse(row.created_at)
+  );
 }
 
 export class TofaClient implements IMediaServerClient {
@@ -224,19 +266,29 @@ export class TofaClient implements IMediaServerClient {
     ]);
     // Every listed id, so a set-aside session is not read back in as a live viewer
     const listed = new Set(listedRows.map((row) => row.session_id));
+    const sessions = rows.map((row) => {
+      const playing = nowPlayingById.get(row.session_id);
+      return parseTofaSession(
+        row,
+        playing,
+        row.media_id ? media.get(row.media_id) : undefined,
+        viewers.find(
+          (viewer) =>
+            viewer.user_id === row.user_id && viewer.channel_id === playing?.live_channel_id
+        )
+      );
+    });
+    logUndescribedSessions(
+      this.url,
+      new Set(rows.map((row) => row.session_id)),
+      rows.flatMap((row, i) =>
+        sessions[i]?.mediaId === ''
+          ? [[row.session_id, undescribedReason(row, nowPlayingById.get(row.session_id), media)]]
+          : []
+      )
+    );
     return [
-      ...rows.map((row) => {
-        const playing = nowPlayingById.get(row.session_id);
-        return parseTofaSession(
-          row,
-          playing,
-          row.media_id ? media.get(row.media_id) : undefined,
-          viewers.find(
-            (viewer) =>
-              viewer.user_id === row.user_id && viewer.channel_id === playing?.live_channel_id
-          )
-        );
-      }),
+      ...sessions,
       ...(nowPlaying.live_sessions ?? [])
         .filter((live) => !listed.has(live.session_id))
         .map(parseTofaLiveSession),
@@ -283,6 +335,12 @@ export class TofaClient implements IMediaServerClient {
       }),
     ]);
     return parseUsers(users, cloudUsers, profiles);
+  }
+
+  async getAccountProfiles(accountExternalId: string): Promise<MediaProfile[]> {
+    return parseProfiles(
+      await this.request<TofaProfile[]>(`/users/${encodeURIComponent(accountExternalId)}/profiles`)
+    );
   }
 
   async getAccountLinks(): Promise<TofaLinkedAccount[]> {
@@ -419,8 +477,14 @@ export class TofaClient implements IMediaServerClient {
     });
   }
 
+  async getRequests(): Promise<ServerRequests> {
+    const { requests_available, version } = await this.systemInfo();
+    if (!requests_available) return { requestsOn: false, version };
+    return { requestsOn: true, version, requests: (await this.listRequests()).map(mapTofaRequest) };
+  }
+
   /** Every request on the server; tofa pages none of them */
-  async getRequests(): Promise<TofaRequest[]> {
+  private async listRequests(): Promise<TofaRequest[]> {
     return (await this.request<{ requests: TofaRequest[] }>('/requests')).requests;
   }
 

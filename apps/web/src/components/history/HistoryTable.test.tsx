@@ -5,11 +5,10 @@ import type { ComponentProps } from 'react';
 import type { SessionWithDetails } from '@tracearr/shared';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { HistoryTable } from './HistoryTable';
-import { DEFAULT_COLUMN_VISIBILITY } from './HistoryFilters';
+import { DEFAULT_COLUMN_VISIBILITY } from './historyColumns';
 
-vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
-}));
+const { t } = vi.hoisted(() => ({ t: vi.fn((key: string) => key) }));
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t }) }));
 
 vi.mock('@/hooks/useServerColorMap', () => ({ useServerColorMap: () => new Map() }));
 
@@ -31,7 +30,10 @@ vi.mock('@tanstack/react-virtual', () => ({
 function renderTable(
   overrides: Partial<SessionWithDetails>,
   onSessionClick?: (session: SessionWithDetails) => void,
-  sort?: Pick<ComponentProps<typeof HistoryTable>, 'sortBy' | 'sortDir' | 'onSortChange'>
+  options?: Pick<
+    ComponentProps<typeof HistoryTable>,
+    'sortBy' | 'sortDir' | 'onSortChange' | 'profileNames' | 'isMultiServer'
+  >
 ) {
   const session = {
     id: 'session-1',
@@ -59,7 +61,7 @@ function renderTable(
           sessions={[session]}
           onSessionClick={onSessionClick}
           columnVisibility={{ ...DEFAULT_COLUMN_VISIBILITY, progress: true }}
-          {...sort}
+          {...options}
         />
       </TooltipProvider>
     </MemoryRouter>
@@ -103,6 +105,48 @@ describe('HistoryTable', () => {
 
     renderTable({ segmentCount: 1 });
     expect(screen.queryByLabelText('count.segment')).not.toBeInTheDocument();
+  });
+
+  it('names the profile in its own column when given the names', () => {
+    renderTable({ profileId: 'p-robin' }, undefined, {
+      profileNames: new Map([['p-robin', 'Robin']]),
+    });
+
+    expect(screen.getByRole('columnheader', { name: 'labels.profile' })).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'Robin' })).toBeInTheDocument();
+  });
+
+  it('names a play whose profile has no row by the name it stored', () => {
+    renderTable({ profileId: null, profileName: 'Kids' }, undefined, { profileNames: new Map() });
+
+    expect(screen.getByRole('cell', { name: 'Kids' })).toBeInTheDocument();
+  });
+
+  it('shows the missing-value marker for a play with no profile', () => {
+    renderTable({ profileId: null }, undefined, { profileNames: new Map() });
+    const headers = screen.getAllByRole('columnheader').map((header) => header.textContent);
+    const cells = screen.getAllByRole('cell');
+    expect(cells[headers.indexOf('labels.profile')]).toHaveTextContent(/^\u2014$/);
+  });
+
+  it('mutes a removed profile over the account avatar and says so in its title', () => {
+    renderTable({ nonMainProfile: { name: 'Sam', thumbUrl: null, removed: true } });
+
+    const profile = screen.getByRole('img', { name: 'labels.profileRemoved' });
+    expect(profile).toHaveAttribute('title', 'labels.profileRemoved');
+    expect(t).toHaveBeenCalledWith('labels.profileRemoved', { name: 'Sam' });
+    expect(screen.getByRole('link', { name: /alice/ })).not.toHaveTextContent('Sam');
+  });
+
+  it('keeps room for the content column past the fixed columns, so a narrow window scrolls', () => {
+    renderTable({}, undefined, { isMultiServer: true, profileNames: new Map() });
+
+    const fixedWidth = screen
+      .getAllByRole('columnheader')
+      .filter((header) => header.style.width.endsWith('px'))
+      .reduce((sum, header) => sum + parseFloat(header.style.width), 0);
+    const tableMinWidth = parseFloat(screen.getByRole('table').style.minWidth);
+    expect(tableMinWidth - fixedWidth).toBeGreaterThanOrEqual(280);
   });
 
   it('sorts the data table from its date header', () => {

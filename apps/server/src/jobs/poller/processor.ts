@@ -44,6 +44,12 @@ import { geoipService } from '../../services/geoip.js';
 import { createMediaServerClient } from '../../services/mediaServer/index.js';
 import { serverWatchedThreshold } from '../../services/mediaServer/byServerType.js';
 import {
+  profileSightings,
+  registerProfileCacheInvalidation,
+  resolveProfiles,
+  type ResolvedProfile,
+} from '../../services/profiles.js';
+import {
   RELAYED_SESSION_GEO,
   resolveSessionGeo,
   type SessionGeo,
@@ -650,7 +656,8 @@ function placeSession(
  * user and item means a new key is a duplicate. JF/Emby key sessions by user, device
  * and item, so their tracking key already covers this. A tofa player that reconnects gets
  * a new session id while the old one stays listed; the tofa client passes on only the
- * newest per device and file, and the confirm step stops the row it replaces.
+ * newest per device and file, and the confirm step stops the row it replaces. Silo lists and
+ * records each session id as its own session, so each is its own play here too.
  */
 async function findOpenRowForSameContent(
   serverType: ServerType,
@@ -679,6 +686,7 @@ async function findOpenRowForSameContent(
     case 'jellyfin':
     case 'emby':
     case 'tofa':
+    case 'silo':
       return undefined;
     default:
       return assertNever(serverType);
@@ -694,12 +702,33 @@ function fillsInMediaLater(serverType: ServerType): boolean {
     case 'plex':
     case 'jellyfin':
     case 'emby':
+    case 'silo':
       return false;
     case 'tofa':
       return true;
     default:
       return assertNever(serverType);
   }
+}
+
+/**
+ * A read that leaves a tracked play's media undescribed, which may be a channel's: the row holds
+ * the media, and the read only says the play is still listed and whether it is paused.
+ */
+function leavesMediaUndescribed(
+  serverType: ServerType,
+  row: typeof sessions.$inferSelect,
+  processed: ProcessedSession
+): boolean {
+  return fillsInMediaLater(serverType) && !!row.ratingKey && !processed.ratingKey;
+}
+
+/** The cache entry for a tracked play as its row records it, for a read that did not describe it */
+function activeSessionFromRow(
+  row: typeof sessions.$inferSelect,
+  input: Omit<Parameters<typeof buildActiveSession>[0], 'session'>
+): ActiveSession {
+  return { ...buildActiveSession({ ...input, session: row }), ...mapSessionRow(row) };
 }
 
 function noSessionChanges(success: boolean): ServerProcessingResult {
@@ -715,7 +744,7 @@ function noSessionChanges(success: boolean): ServerProcessingResult {
 
 /**
  * Issue #57: Plex keeps a sessionKey across items (e.g. "Play Next Episode"), so a
- * tracked session can change media. JF/Emby key sessions by item. Whether tofa moves a
+ * tracked session can change media. JF/Emby key sessions by item. Whether tofa or Silo moves a
  * session to the next item is unknown, so a new item under its session id is a new play.
  * Normalize '' to null: a row stored during a metadata blip carries an empty
  * ratingKey, which detectMediaChange would otherwise read as a real key and treat
@@ -729,6 +758,7 @@ function isMediaChange(
   switch (serverType) {
     case 'plex':
     case 'tofa':
+    case 'silo':
       return detectMediaChange(existingRatingKey || null, ratingKey || null);
     case 'jellyfin':
     case 'emby':
@@ -912,15 +942,21 @@ async function processServerSessions(
       processed: ProcessedSession,
       sessionKey: string
     ): Promise<boolean> => {
-      if (!cacheService || !processed.ratingKey) return false;
+      if (!cacheService) return false;
       switch (sessionIdentity) {
-        case 'sessionKey':
-          return cacheService.hasTerminationCooldown(
-            server.id,
-            processed.sessionKey,
-            processed.ratingKey
-          );
+        case 'sessionKey': {
+          // A read that did not describe its media has no key; the cache keeps the one the
+          // play was killed under.
+          const ratingKey =
+            processed.ratingKey ||
+            activeSessions.find(
+              (s) => s.serverId === server.id && s.sessionKey === processed.sessionKey
+            )?.ratingKey;
+          if (!ratingKey) return false;
+          return cacheService.hasTerminationCooldown(server.id, processed.sessionKey, ratingKey);
+        }
         case 'composite': {
+          if (!processed.ratingKey) return false;
           const kill = killCooldowns.get(sessionKey);
           if (!kill) return false;
           if (isLeftoverOfKill(kill, processed.progressMs, Date.now())) return true;
@@ -1044,8 +1080,7 @@ async function processServerSessions(
     // First pass: identify server users and resolve from cache or mark for creation
     const sessionServerUserIds: (string | null)[] = [];
 
-    for (let i = 0; i < processedSessions.length; i++) {
-      const processed = processedSessions[i]!;
+    for (const [i, processed] of processedSessions.entries()) {
       const existingServerUser = serverUserByExternalId.get(processed.externalUserId);
 
       if (existingServerUser) {
@@ -1090,8 +1125,7 @@ async function processServerSessions(
 
     if (serverUsersToCreate.length > 0) {
       const created = await createSessionServerUsers(server, serverUsersToCreate);
-      for (let i = 0; i < serverUsersToCreate.length; i++) {
-        const serverUserToCreate = serverUsersToCreate[i]!;
+      for (const [i, serverUserToCreate] of serverUsersToCreate.entries()) {
         const newServerUser = created[i];
         if (newServerUser) {
           sessionServerUserIds[serverUserToCreate.sessionIndex] = newServerUser.id;
@@ -1101,13 +1135,37 @@ async function processServerSessions(
       }
     }
 
+    // Set before any play goes pending or is written, so either one carries its profile. A
+    // profile is optional data, so a failed write stores the plays with the profile name only.
+    const profiles = await resolveProfiles(
+      server.id,
+      profileSightings(
+        processedSessions.map((processed) => ({
+          accountExternalId: processed.externalUserId,
+          profileExternalId: processed.profileExternalId,
+          profileName: processed.profileName,
+        })),
+        (accountId) => serverUserByExternalId.get(accountId)?.id
+      ),
+      'refresh'
+    ).catch((error: unknown) => {
+      console.error(`[Poller] Failed to resolve profiles on ${server.name}:`, error);
+      return new Map<string, ResolvedProfile>();
+    });
+    for (const processed of processedSessions) {
+      const profile = processed.profileExternalId
+        ? profiles.get(processed.profileExternalId)
+        : undefined;
+      processed.profileId = profile?.id ?? null;
+      processed.nonMainProfile = profile?.nonMainProfile;
+    }
+
     // OPTIMIZATION: Batch load recent sessions for rule evaluation (new sessions only)
     // and batch the active-session lookup for already-tracked sessions.
     const serverUsersWithNewSessions = new Set<string>();
     const sessionKeysToCheck: string[] = [];
     const compositeIdentitiesToCheck: { serverUserId: string; ratingKey: string }[] = [];
-    for (let i = 0; i < processedSessions.length; i++) {
-      const processed = processedSessions[i]!;
+    for (const [i, processed] of processedSessions.entries()) {
       const serverUserId = sessionServerUserIds[i];
       // serverUserId must match what pollServers uses from cachedSessions
       const sessionKey = buildCompositeKey({
@@ -1251,8 +1309,7 @@ async function processServerSessions(
     };
 
     // Process each session
-    for (let i = 0; i < processedSessions.length; i++) {
-      const processed = processedSessions[i]!;
+    for (const [i, processed] of processedSessions.entries()) {
       const serverUserId = sessionServerUserIds[i];
       const sessionKey = buildCompositeKey({
         serverType: server.type,
@@ -1468,20 +1525,18 @@ async function processServerSessions(
                   `[Poller] Rediscovered session ${existing.id} already stopped, skipping resurrection`
                 );
               } else {
-                const activeSession = buildActiveSession({
-                  session: existing,
-                  processed,
-                  user: userDetail,
-                  geo,
-                  server,
-                  overrides: {
-                    state: stateThroughBuffering(existing.state, processed),
-                    lastPausedAt: existing.lastPausedAt,
-                    pausedDurationMs: existing.pausedDurationMs ?? 0,
-                    watched: existing.watched ?? false,
-                  },
-                });
-                updatedSessions.push(activeSession);
+                const overrides = {
+                  state: stateThroughBuffering(existing.state, processed),
+                  lastPausedAt: existing.lastPausedAt,
+                  pausedDurationMs: existing.pausedDurationMs ?? 0,
+                  watched: existing.watched ?? false,
+                };
+                const recovered = { processed, user: userDetail, geo, server, overrides };
+                updatedSessions.push(
+                  leavesMediaUndescribed(server.type, existing, processed)
+                    ? { ...activeSessionFromRow(existing, recovered), ...overrides }
+                    : buildActiveSession({ ...recovered, session: existing })
+                );
               }
             } catch (err) {
               console.error(`[Poller] Failed to recover rediscovered session ${existing.id}:`, err);
@@ -1792,18 +1847,32 @@ async function processServerSessions(
           // media or position to trust, so those stay as they are until a read describes it. Its
           // pause state still comes from the stream list, so a pause or resume is recorded. Without
           // one the play is still running, so it is marked seen on the flush clock or the stale
-          // sweep stops it.
-          if (fillsInMediaLater(server.type) && existingSession.ratingKey && !processed.ratingKey) {
+          // sweep stops it, and its cache entry is sent on every read: once the entry expires, the
+          // play reads as new.
+          if (leavesMediaUndescribed(server.type, existingSession, processed)) {
+            // The cached entry has the media and position from the last described read, which the
+            // row only holds as of its last flush.
+            const kept =
+              activeSessions.find((s) => s.id === existingSession.id) ??
+              activeSessionFromRow(existingSession, { processed, user: userDetail, geo, server });
             const newState = stateThroughBuffering(existingSession.state, processed);
             if (newState === existingSession.state) {
               const seenAt = Date.now();
               if (shouldFlushDbWrite(existingSession.id, seenAt)) {
-                await db
+                const touched = await db
                   .update(sessions)
                   .set({ lastSeenAt: new Date(seenAt) })
-                  .where(and(sessionRowById(existingSession), isNull(sessions.stoppedAt)));
+                  .where(and(sessionRowById(existingSession), isNull(sessions.stoppedAt)))
+                  .returning({ id: sessions.id });
+                if (touched.length === 0) {
+                  console.log(
+                    `[Poller] Session ${existingSession.id} already stopped, skipping resurrection`
+                  );
+                  continue;
+                }
                 recordDbWrite(existingSession.id, seenAt);
               }
+              updatedSessions.push({ ...kept, state: newState });
               continue;
             }
 
@@ -1835,23 +1904,7 @@ async function processServerSessions(
               { state: newState },
               now
             );
-            // The cached entry has the position from the last described read, which the row only
-            // holds as of its last flush.
-            const cached = activeSessions.find((s) => s.id === existingSession.id);
-            updatedSessions.push({
-              ...(cached ?? {
-                ...buildActiveSession({
-                  session: existingSession,
-                  processed,
-                  user: userDetail,
-                  geo,
-                  server,
-                }),
-                ...mapSessionRow(existingSession),
-              }),
-              state: newState,
-              ...pauseResult,
-            });
+            updatedSessions.push({ ...kept, state: newState, ...pauseResult });
             continue;
           }
 
@@ -2471,6 +2524,7 @@ export function initializePoller(cache: CacheService, pubSub: PubSubService): vo
   registerRuleSubscribers();
   setPauseWakeDeps({ pubSubService });
   registerPauseWakeSubscriptions();
+  registerProfileCacheInvalidation();
 }
 
 /**

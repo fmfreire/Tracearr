@@ -3,7 +3,11 @@ import { assertNever, type ServerType } from '@tracearr/shared';
 import { countedSessionSql } from '../db/sessions/rules.js';
 import { db } from '../db/client.js';
 import { servers } from '../db/schema.js';
-import { getSessionChunkRanges, uncapDecompressionForTx } from '../db/timescale.js';
+import {
+  getSessionChunkRanges,
+  sessionRowPoint,
+  uncapDecompressionForTx,
+} from '../db/timescale.js';
 import { getServerTrackingStart } from '../services/import/trackingCutoff.js';
 import {
   byInstant,
@@ -38,6 +42,10 @@ export function importForm(alias: string, type: DuplicateCleanupServer['type']):
       return sql`(${a}.external_session_id IS NOT NULL AND ${a}.session_key = ${a}.external_session_id)`;
     case 'tofa':
       return sql`(${a}.session_key = 'tofa-' || ${a}.external_session_id)`;
+    // Silo history is matched to captured plays by session id, and each Silo session is its own
+    // play, so no Silo import is a duplicate to remove
+    case 'silo':
+      return sql`FALSE`;
     default:
       return assertNever(type);
   }
@@ -273,13 +281,17 @@ async function importsSharingChain(
  * the doomed rows by (id, started_at) and return the started_at of each row
  * deleted. `bounds` constrains alias `s` in the DELETE and is the caller's
  * guard on which rows may go. A root_id must never be a doomed row's own id.
- * Runs inside the caller's transaction, after uncapDecompressionForTx.
+ * Runs inside the caller's transaction, after uncapDecompressionForTx. One
+ * DELETE decompresses every compressed batch its bounds reach; with
+ * `pointDeletes` each row takes its own DELETE on its constant key and
+ * segment, which decompresses only the batch holding the row.
  */
 export async function deleteSessionsRepointingChildren(
   tx: { execute: (query: SQL) => Promise<{ rows: unknown[] }> },
   serverId: string,
   doomed: Array<{ id: string; started_at: string; server_user_id: string; root_id: string }>,
-  bounds: SQL
+  bounds: SQL,
+  pointDeletes = false
 ): Promise<string[]> {
   const doomedIds = doomed.map((p) => p.id);
   const minStarted = doomed.map((p) => p.started_at).sort(byInstant)[0];
@@ -299,6 +311,19 @@ export async function deleteSessionsRepointingChildren(
     await repointChildren(tx, serverId, childRows, doomed);
   }
 
+  if (pointDeletes) {
+    const deleted: string[] = [];
+    for (const p of doomed) {
+      const removed = await tx.execute(sql`
+        DELETE FROM sessions s
+        WHERE ${sessionRowPoint('s', { ...p, server_id: serverId })}
+          AND ${bounds}
+        RETURNING s.started_at
+      `);
+      deleted.push(...(removed.rows as Array<{ started_at: string }>).map((r) => r.started_at));
+    }
+    return deleted;
+  }
   const removed = await tx.execute(sql`
     DELETE FROM sessions s
     USING unnest(${uuids(doomedIds)}, ${sql.param(doomed.map((p) => p.started_at))}::timestamptz[]) AS d(id, started_at)
