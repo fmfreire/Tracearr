@@ -17,8 +17,6 @@
  */
 
 import type { FastifyPluginAsync } from 'fastify';
-import { eq, and, desc, isNull, sql } from 'drizzle-orm';
-import { userIdParamSchema, identityScopeQuerySchema } from '@tracearr/shared';
 import { membershipStatusFor } from '../../services/membership.js';
 import { eq, and, desc, inArray, isNull, sql } from 'drizzle-orm';
 import {
