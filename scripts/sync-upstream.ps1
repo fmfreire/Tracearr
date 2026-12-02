@@ -130,11 +130,21 @@ if (-not $resumingSync) {
   if ($LASTEXITCODE -ne 0) {
   Write-Host "Conflict detected during merge. Resolving known fork divergences..." -ForegroundColor Yellow
   
-  # 1. Pruned CI files that fork intentionally deleted: keep deleted
+  # 1. Pruned CI/upstream-only workflows that fork intentionally deleted: keep deleted
   $deletedFiles = @(
     ".github/renovate.json",
     ".github/workflows/renovate.yml",
-    ".github/workflows/snyk.yml"
+    ".github/workflows/snyk.yml",
+    ".github/workflows/cut-release.yml",
+    ".github/workflows/geoip.yml",
+    ".github/workflows/insiders.yml",
+    ".github/workflows/issue-labeler.yml",
+    ".github/workflows/nightly.yml",
+    ".github/workflows/stale-needs-information.yml",
+    ".github/workflows/vouch-check-issue.yml",
+    ".github/workflows/vouch-check-pr.yml",
+    ".github/workflows/vouch-manage-by-discussion.yml",
+    ".github/workflows/vouch-manage-by-issue.yml"
   )
   foreach ($df in $deletedFiles) {
     $isConflict = & git status --porcelain $df
