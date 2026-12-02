@@ -103,7 +103,7 @@ if (-not $resumingSync) {
   Write-Host "==> Fetching latest changes from origin and upstream..." -ForegroundColor Cyan
   & git @gitCredArgs fetch origin
   if ($LASTEXITCODE -ne 0) { exit 1 }
-  & git fetch upstream --tags
+  & git fetch upstream --no-tags
   if ($LASTEXITCODE -ne 0) { exit 1 }
 
   # Check if there are updates from upstream
