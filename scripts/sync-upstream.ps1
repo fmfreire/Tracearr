@@ -252,13 +252,19 @@ if (-not $resumingSync) {
     $paddedIdx = $nextIdx.ToString("D4")
     $newTag = "${paddedIdx}_membership_enforcement"
 
-    # Find the current membership migration SQL file
+    # Find the current membership migration SQL file (prefer highest index if duplicates exist)
     $migDir = Join-Path $repoRoot "apps/server/src/db/migrations"
-    $currentSqlFile = Get-ChildItem -Path $migDir -Filter "*membership_enforcement.sql" | Select-Object -First 1
+    $allMembershipSql = Get-ChildItem -Path $migDir -Filter "*membership_enforcement.sql" | Sort-Object Name
+    $currentSqlFile = $allMembershipSql | Select-Object -Last 1
     if ($currentSqlFile) {
       $targetSqlPath = Join-Path $migDir "$newTag.sql"
       if ($currentSqlFile.FullName -ne $targetSqlPath) {
         & git mv -f $currentSqlFile.FullName $targetSqlPath 2>&1 | Out-Null
+      }
+      foreach ($oldSql in $allMembershipSql) {
+        if ($oldSql.FullName -ne $currentSqlFile.FullName -and $oldSql.FullName -ne $targetSqlPath) {
+          & git rm -f $oldSql.FullName 2>&1 | Out-Null
+        }
       }
       & git add $targetSqlPath
     }
